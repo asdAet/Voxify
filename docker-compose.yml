@@ -1,0 +1,30 @@
+services:
+  piper-tts:
+    build:
+      context: ./piper-server
+    image: voxify-piper:local
+    container_name: voxify-piper
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:5000:5000"
+    environment:
+      PIPER_HOST: "0.0.0.0"
+      PIPER_PORT: "5000"
+      PIPER_DATA_DIR: "/data"
+      PIPER_DEFAULT_VOICE: "ru_RU-ruslan-medium"
+      PIPER_AUTO_DOWNLOAD_DEFAULT: "true"
+      PIPER_PRELOAD_VOICES: "ru_RU-denis-medium,ru_RU-dmitri-medium,ru_RU-irina-medium,en_US-lessac-high,en_US-ryan-high,en_US-libritts-high,en_GB-cori-high,de_DE-thorsten-high,fr_FR-siwis-medium,es_ES-sharvard-medium"
+      PIPER_LANGUAGE_VOICES: "ru_RU=ru_RU-ruslan-medium,en_US=en_US-lessac-high,en_GB=en_GB-cori-high,de_DE=de_DE-thorsten-high,fr_FR=fr_FR-siwis-medium,es_ES=es_ES-sharvard-medium"
+      PIPER_MAX_LOADED_VOICES: "1"
+      PIPER_MAX_VOICE_BYTES: "524288000"
+    volumes:
+      - piper-data:/data
+    healthcheck:
+      test: ["CMD", "python", "-c", "import json,urllib.request; json.load(urllib.request.urlopen('http://127.0.0.1:5000/health', timeout=3))"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10m
+
+volumes:
+  piper-data:

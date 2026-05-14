@@ -1,0 +1,725 @@
+from client_utils import get_account_instance, get_last_fragment
+from base_plugin import BasePlugin, HookResult, HookStrategy
+from org.telegram.messenger import SendMessagesHelper
+from ui.settings import Header, Input, Divider, Switch, Selector, Text
+from ui.bulletin import BulletinHelper
+from ui.alert import AlertDialogBuilder
+from java.io import File
+import json, os, re, threading, time, uuid
+import requests
+
+__id__ = "Voxify"
+__name__ = "Voxify"
+__description__ = "Локальная озвучка сообщений через Piper Docker"
+__author__ = "@methoddpp"
+__min_version__ = "11.9.0"
+__icon__ = "pomogitechezahuynya/3"
+__version__ = "3.1"
+
+DEFAULT_SERVER_URL = "http://127.0.0.1:5000"
+save_dir = "/storage/emulated/0/Download/Voxify"
+generated_dir = os.path.join(save_dir, "generated")
+state_file = os.path.join(save_dir, "voxify_state.json")
+generated_prefix = "voxify_"
+
+language_items = (
+    "Авто",
+    "Русский",
+    "English (US)",
+    "English (UK)",
+    "Deutsch",
+    "Français",
+    "Español",
+)
+
+language_codes = (
+    "auto",
+    "ru_RU",
+    "en_US",
+    "en_GB",
+    "de_DE",
+    "fr_FR",
+    "es_ES",
+)
+
+
+def ensure_dir(path):
+    if not os.path.exists(path):
+        os.makedirs(path)
+
+
+def ensure_save_dir():
+    ensure_dir(save_dir)
+    ensure_dir(generated_dir)
+
+
+def parse_float(value, default=None):
+    try:
+        if value is None or str(value).strip() == "":
+            return default
+        return float(value)
+    except Exception:
+        return default
+
+
+def parse_int(value, default=None):
+    try:
+        if value is None or str(value).strip() == "":
+            return default
+        return int(value)
+    except Exception:
+        return default
+
+
+def safe_index(value, items, default=0):
+    try:
+        index = int(value)
+    except Exception:
+        index = default
+    if index < 0 or index >= len(items):
+        return default
+    return index
+
+
+def normalize_voice_id(value):
+    voice_id = (value or "").strip()
+    if not re.match(r"^[A-Za-z0-9_.-]{1,128}$", voice_id):
+        return None
+    return voice_id
+
+
+def normalize_language_code(value):
+    language = (value or "").strip()
+    if not re.match(r"^[a-z]{2}_[A-Z]{2}$", language):
+        return None
+    return language
+
+
+class PluginState:
+    def __init__(self, path):
+        self.path = path
+        self.data = self._load()
+
+    def _load(self):
+        ensure_save_dir()
+        if not os.path.exists(self.path):
+            return {"manual_voice": None}
+        try:
+            with open(self.path, "r") as file:
+                data = json.load(file)
+        except Exception:
+            data = {}
+        if not isinstance(data, dict):
+            data = {}
+        return {"manual_voice": data.get("manual_voice")}
+
+    def save(self):
+        ensure_save_dir()
+        with open(self.path, "w") as file:
+            json.dump(self.data, file, indent=2, sort_keys=True)
+
+    def get_manual_voice(self):
+        return self.data.get("manual_voice")
+
+    def set_manual_voice(self, voice):
+        self.data["manual_voice"] = voice
+        self.save()
+
+
+class GeneratedFileCleaner:
+    @staticmethod
+    def cleanup_older_than(seconds):
+        ensure_save_dir()
+        now = time.time()
+        for name in os.listdir(generated_dir):
+            if not GeneratedFileCleaner._is_generated_name(name):
+                continue
+            path = os.path.join(generated_dir, name)
+            try:
+                if os.path.isfile(path) and now - os.path.getmtime(path) >= seconds:
+                    os.remove(path)
+            except Exception:
+                pass
+
+    @staticmethod
+    def schedule_delete(path, delay_seconds):
+        if not path:
+            return
+        threading.Thread(
+            target=GeneratedFileCleaner._delete_after_delay,
+            args=(path, delay_seconds),
+            daemon=True,
+        ).start()
+
+    @staticmethod
+    def delete_now(path):
+        try:
+            if path and os.path.isfile(path):
+                os.remove(path)
+        except Exception:
+            pass
+
+    @staticmethod
+    def _delete_after_delay(path, delay_seconds):
+        if delay_seconds > 0:
+            time.sleep(delay_seconds)
+        GeneratedFileCleaner.delete_now(path)
+        GeneratedFileCleaner.cleanup_older_than(delay_seconds)
+
+    @staticmethod
+    def _is_generated_name(name):
+        return name.startswith(generated_prefix) and (
+            name.endswith(".ogg") or name.endswith(".wav") or name.endswith(".part")
+        )
+
+
+class VoxifyPlugin(BasePlugin):
+    def on_plugin_load(self):
+        GeneratedFileCleaner.cleanup_older_than(0)
+        self.add_on_send_message_hook()
+
+    def create_settings(self):
+        return [
+            Header("Основное"),
+            Switch(
+                key="voxify_caption_enabled",
+                text="Подпись под голосовым",
+                default=True,
+                subtext="Добавляет короткую подпись после отправки аудио.",
+            ),
+            Header("Озвучка"),
+            Input(
+                key="voxify_server_url",
+                text="Локальный сервер",
+                default=DEFAULT_SERVER_URL,
+                subtext="Обычно http://127.0.0.1:5000.",
+            ),
+            Selector(
+                key="voxify_language",
+                text="Язык озвучки",
+                default=0,
+                items=language_items,
+            ),
+            Input(
+                key="voxify_length_scale",
+                text="Темп речи",
+                default="1.0",
+                subtext="0.85 быстрее, 1.0 обычно, 1.15 медленнее.",
+            ),
+            Input(
+                key="voxify_sentence_silence",
+                text="Пауза между предложениями",
+                default="0.2",
+                subtext="В секундах. Обычно 0.0-0.4.",
+            ),
+            Input(
+                key="voxify_cleanup_delay",
+                text="Очистка файлов через, сек.",
+                default="180",
+                subtext="Временный OGG удаляется после отправки.",
+            ),
+            Divider(),
+            Text(
+                text="Справка по настройкам",
+                subtext="Что делает каждая настройка и какие команды есть.",
+                create_sub_fragment=self._create_help_settings,
+            ),
+        ]
+
+    def _create_help_settings(self):
+        return [
+            Header("Справка"),
+            Text(
+                text="Локальный сервер",
+                subtext="Адрес Docker-сервиса Piper на этом же устройстве. Для телефона обычно http://127.0.0.1:5000.",
+            ),
+            Text(
+                text="Язык озвучки",
+                subtext="Авто выбирает голос по тексту. Если нужен строгий язык, выбери его вручную.",
+            ),
+            Text(
+                text="Темп речи",
+                subtext="Это Piper length_scale: меньше значение - быстрее речь, больше значение - медленнее.",
+            ),
+            Text(
+                text="Пауза между предложениями",
+                subtext="Добавляет тишину между предложениями, чтобы длинные тексты звучали спокойнее.",
+            ),
+            Text(
+                text="Очистка файлов",
+                subtext="Плагин хранит аудио только пока Telegram забирает файл, потом удаляет его.",
+            ),
+            Header("Команды"),
+            Text(
+                text=".tts текст",
+                subtext="Создать и отправить голосовое сообщение.",
+            ),
+            Text(
+                text=".voxvoices",
+                subtext="Показать установленные голоса.",
+            ),
+            Text(
+                text=".voxlangs",
+                subtext="Показать языки и установленные голоса по языкам.",
+            ),
+            Text(
+                text=".voxvoice download voice_id",
+                subtext="Скачать официальный голос Piper, например ru_RU-irina-medium.",
+            ),
+            Text(
+                text=".voxvoice add id lang model_url config_url",
+                subtext="Добавить кастомный голос из URL. Пример языка: ru_RU, en_US, de_DE.",
+            ),
+            Text(
+                text=".voxvoice upload id lang model_path config_path",
+                subtext="Загрузить кастомный голос с телефона.",
+            ),
+            Text(
+                text=".voxvoice use id / .voxvoice auto",
+                subtext="use включает ручной голос поверх автоязыка, auto возвращает автоматический выбор.",
+            ),
+        ]
+
+    def on_send_message_hook(self, account, params) -> HookStrategy:
+        if not isinstance(params.message, str):
+            return HookResult()
+
+        message = params.message.strip()
+
+        if message in (".voxhelp", ".piperhelp"):
+            BulletinHelper.show_info(self._help_text())
+            return HookResult(strategy=HookStrategy.CANCEL, params=params)
+
+        if message in (".voxvoices", ".pipervoices"):
+            self._show_voices()
+            return HookResult(strategy=HookStrategy.CANCEL, params=params)
+
+        if message == ".voxlangs":
+            self._show_languages()
+            return HookResult(strategy=HookStrategy.CANCEL, params=params)
+
+        if message.startswith(".voxlang"):
+            self._handle_language_command(message)
+            return HookResult(strategy=HookStrategy.CANCEL, params=params)
+
+        if message.startswith(".voxvoice") or message.startswith(".pipervoice"):
+            self._handle_voice_command(message)
+            return HookResult(strategy=HookStrategy.CANCEL, params=params)
+
+        if not message.startswith(".tts"):
+            return HookResult()
+
+        try:
+            text = " ".join(message.split()[1:])
+
+            if len(text) == 0:
+                BulletinHelper.show_info("Пример: .tts Привет, это Voxify")
+                return HookResult(strategy=HookStrategy.CANCEL, params=params)
+
+            alert = LoadingDialogHelper()
+            alert.show()
+
+            threading.Thread(
+                target=self.handle_tts,
+                args=(text, params, alert),
+                daemon=True,
+            ).start()
+
+            return HookResult(strategy=HookStrategy.CANCEL, params=params)
+
+        except Exception:
+            BulletinHelper.show_error("Ошибка в коде плагина")
+            return HookResult(strategy=HookStrategy.CANCEL, params=params)
+
+    def handle_tts(self, text, params, alert):
+        tts_file = None
+        try:
+            tts_file, error = self.get_tts_result(text)
+
+            if tts_file is not None:
+                self._send_audio(
+                    tts_file,
+                    alert,
+                    params.peer,
+                    params.replyToMsg,
+                    params.replyToTopMsg,
+                )
+                return True
+
+            alert.destruct()
+            if error is not None:
+                BulletinHelper.show_error("Ошибка Piper: " + error)
+            return False
+        except Exception as e:
+            GeneratedFileCleaner.delete_now(tts_file)
+            alert.destruct()
+            BulletinHelper.show_error(str(e))
+            return False
+
+    def _send_audio(self, file, alert, dialog_id, replyToMsg=None, replyToTopMsg=None):
+        account_instance = get_account_instance()
+        caption = "Озвучено через Voxify" if self.get_setting("voxify_caption_enabled", True) else ""
+
+        SendMessagesHelper.prepareSendingDocument(
+            account_instance, file, file, None, caption, "audio/ogg",
+            dialog_id, replyToMsg, replyToTopMsg, None, None, None,
+            True, 0, None, None, 0, False,
+        )
+
+        alert.destruct()
+        GeneratedFileCleaner.schedule_delete(file, self._cleanup_delay())
+
+    def get_tts_result(self, text):
+        ensure_save_dir()
+        GeneratedFileCleaner.cleanup_older_than(self._cleanup_delay())
+
+        filename = "{}{}.ogg".format(generated_prefix, uuid.uuid4())
+        save_file = File(generated_dir, filename).getAbsolutePath()
+        temp_file = save_file + ".part"
+
+        server_url = self._server_url()
+        if len(server_url) == 0:
+            return None, "Адрес Piper-сервера пустой"
+
+        try:
+            response = requests.post(
+                server_url + "/synthesize",
+                json=self._synthesis_payload(text),
+                timeout=120,
+                stream=True,
+            )
+
+            if response.status_code != 200:
+                return None, self._extract_error(response)
+
+            with open(temp_file, "wb") as file:
+                for chunk in response.iter_content(chunk_size=8192):
+                    if chunk:
+                        file.write(chunk)
+            os.replace(temp_file, save_file)
+        except Exception:
+            GeneratedFileCleaner.delete_now(temp_file)
+            raise
+
+        return save_file, None
+
+    def _synthesis_payload(self, text):
+        payload = {
+            "text": text,
+            "language": self._language_code(),
+            "format": "ogg",
+            "normalize_audio": True,
+        }
+
+        manual_voice = PluginState(state_file).get_manual_voice()
+        if manual_voice:
+            payload["voice"] = manual_voice
+
+        length_scale = parse_float(self.get_setting("voxify_length_scale", "1.0"), None)
+        if length_scale is not None:
+            payload["length_scale"] = length_scale
+
+        sentence_silence = parse_float(self.get_setting("voxify_sentence_silence", "0.2"), None)
+        if sentence_silence is not None:
+            payload["sentence_silence"] = sentence_silence
+
+        return payload
+
+    def _server_url(self):
+        server_url = (self.get_setting("voxify_server_url", DEFAULT_SERVER_URL) or "").strip().rstrip("/")
+        for suffix in ("/synthesize", "/voices", "/languages"):
+            if server_url.endswith(suffix):
+                server_url = server_url[:-len(suffix)]
+        return server_url.rstrip("/")
+
+    def _language_code(self):
+        index = safe_index(self.get_setting("voxify_language", 0), language_codes, 0)
+        return language_codes[index]
+
+    def _cleanup_delay(self):
+        delay = parse_int(self.get_setting("voxify_cleanup_delay", "180"), 180)
+        if delay is None or delay < 10:
+            return 10
+        if delay > 3600:
+            return 3600
+        return delay
+
+    def _handle_language_command(self, message):
+        parts = message.split()
+        if len(parts) != 3 or parts[1].lower() != "use":
+            BulletinHelper.show_info("Пример: .voxlang use ru_RU")
+            return
+
+        language = normalize_language_code(parts[2])
+        if language is None:
+            BulletinHelper.show_error("Неверный код языка. Пример: ru_RU")
+            return
+
+        if language in language_codes:
+            self.set_setting("voxify_language", language_codes.index(language), reload_settings=True)
+            BulletinHelper.show_info("Язык выбран: " + language)
+            return
+
+        BulletinHelper.show_error("Такого языка нет в селекторе. Для кастомного языка добавь голос через .voxvoice add/upload")
+
+    def _handle_voice_command(self, message):
+        try:
+            parts = message.split()
+            if len(parts) < 2:
+                BulletinHelper.show_info(self._help_text())
+                return
+
+            command = parts[1].lower()
+
+            if command == "current":
+                manual_voice = PluginState(state_file).get_manual_voice()
+                if manual_voice:
+                    BulletinHelper.show_info("Ручной голос: " + manual_voice)
+                else:
+                    BulletinHelper.show_info("Ручной голос выключен. Работает автоязык.")
+                return
+
+            if command == "auto":
+                PluginState(state_file).set_manual_voice(None)
+                BulletinHelper.show_info("Автоматический выбор голоса включен")
+                return
+
+            if command == "use":
+                if len(parts) < 3:
+                    BulletinHelper.show_error("Пример: .voxvoice use ru_RU-irina-medium")
+                    return
+                voice = normalize_voice_id(parts[2])
+                if voice is None:
+                    BulletinHelper.show_error("Неверный id голоса")
+                    return
+                if not self._voice_exists(voice):
+                    BulletinHelper.show_error("Голос не найден: " + voice)
+                    return
+                PluginState(state_file).set_manual_voice(voice)
+                BulletinHelper.show_info("Выбран ручной голос: " + voice)
+                return
+
+            if command == "download":
+                if len(parts) < 3:
+                    BulletinHelper.show_error("Пример: .voxvoice download ru_RU-irina-medium")
+                    return
+                voice = normalize_voice_id(parts[2])
+                if voice is None:
+                    BulletinHelper.show_error("Неверный id голоса")
+                    return
+                self._run_voice_task(self._download_voice, voice)
+                return
+
+            if command == "add":
+                if len(parts) < 6:
+                    BulletinHelper.show_error("Пример: .voxvoice add myvoice ru_RU https://.../voice.onnx https://.../voice.onnx.json")
+                    return
+                voice = normalize_voice_id(parts[2])
+                language = normalize_language_code(parts[3])
+                if voice is None or language is None:
+                    BulletinHelper.show_error("Неверный id голоса или код языка")
+                    return
+                self._run_voice_task(self._add_voice_from_urls, voice, language, parts[4], parts[5])
+                return
+
+            if command == "upload":
+                if len(parts) < 6:
+                    BulletinHelper.show_error("Пример: .voxvoice upload myvoice ru_RU /path/voice.onnx /path/voice.onnx.json")
+                    return
+                voice = normalize_voice_id(parts[2])
+                language = normalize_language_code(parts[3])
+                if voice is None or language is None:
+                    BulletinHelper.show_error("Неверный id голоса или код языка")
+                    return
+                model_path = parts[4]
+                config_path = parts[5]
+                if not os.path.exists(model_path):
+                    BulletinHelper.show_error("Файл не найден: " + model_path)
+                    return
+                if not os.path.exists(config_path):
+                    BulletinHelper.show_error("Файл не найден: " + config_path)
+                    return
+                self._run_voice_task(self._upload_voice, voice, language, model_path, config_path)
+                return
+
+            if command == "del":
+                if len(parts) < 3:
+                    BulletinHelper.show_error("Пример: .voxvoice del myvoice")
+                    return
+                voice = normalize_voice_id(parts[2])
+                if voice is None:
+                    BulletinHelper.show_error("Неверный id голоса")
+                    return
+                self._run_voice_task(self._delete_voice, voice)
+                return
+
+            BulletinHelper.show_error("Неизвестная команда. Помощь: .voxhelp")
+        except Exception as e:
+            BulletinHelper.show_error(str(e))
+
+    def _run_voice_task(self, target, *args):
+        alert = LoadingDialogHelper()
+        alert.show()
+        threading.Thread(target=self._voice_task_wrapper, args=(target, alert) + args, daemon=True).start()
+
+    def _voice_task_wrapper(self, target, alert, *args):
+        try:
+            message = target(*args)
+            alert.destruct()
+            BulletinHelper.show_info(message)
+        except Exception as e:
+            alert.destruct()
+            BulletinHelper.show_error(str(e))
+
+    def _download_voice(self, voice):
+        response = requests.post(
+            self._server_url() + "/voices/download",
+            json={"voice": voice},
+            timeout=120,
+        )
+        if response.status_code != 200:
+            raise Exception(self._extract_error(response))
+        return "Голос скачан: " + voice
+
+    def _add_voice_from_urls(self, voice, language, model_url, config_url):
+        response = requests.post(
+            self._server_url() + "/voices/from-url",
+            json={
+                "voice": voice,
+                "language": language,
+                "model_url": model_url,
+                "config_url": config_url,
+                "overwrite": True,
+            },
+            timeout=120,
+        )
+        if response.status_code != 200:
+            raise Exception(self._extract_error(response))
+        return "Голос добавлен: " + voice + " (" + language + ")"
+
+    def _upload_voice(self, voice, language, model_path, config_path):
+        with open(model_path, "rb") as model_file:
+            with open(config_path, "rb") as config_file:
+                response = requests.post(
+                    self._server_url() + "/voices/upload",
+                    data={"voice": voice, "language": language, "overwrite": "true"},
+                    files={"model": model_file, "config": config_file},
+                    timeout=120,
+                )
+        if response.status_code != 200:
+            raise Exception(self._extract_error(response))
+        return "Голос добавлен: " + voice + " (" + language + ")"
+
+    def _delete_voice(self, voice):
+        response = requests.delete(
+            self._server_url() + "/voices/" + voice,
+            timeout=120,
+        )
+        if response.status_code != 200:
+            raise Exception(self._extract_error(response))
+        state = PluginState(state_file)
+        if state.get_manual_voice() == voice:
+            state.set_manual_voice(None)
+        return "Голос удален: " + voice
+
+    def _show_voices(self):
+        try:
+            response = requests.get(self._server_url() + "/voices", timeout=15)
+            if response.status_code != 200:
+                BulletinHelper.show_error(self._extract_error(response))
+                return
+
+            data = response.json()
+            voices = data.get("voices", {})
+            manual_voice = PluginState(state_file).get_manual_voice()
+            lines = ["Ручной голос: " + (manual_voice or "выключен")]
+            if len(voices) == 0:
+                lines.append("Голоса не установлены")
+            else:
+                for voice_id in sorted(voices.keys()):
+                    voice = voices[voice_id]
+                    language = voice.get("language") or "unknown"
+                    lines.append("- {} [{}]".format(voice_id, language))
+
+            BulletinHelper.show_info("\n".join(lines[:45]))
+        except Exception as e:
+            BulletinHelper.show_error(str(e))
+
+    def _show_languages(self):
+        try:
+            response = requests.get(self._server_url() + "/languages", timeout=15)
+            if response.status_code != 200:
+                BulletinHelper.show_error(self._extract_error(response))
+                return
+
+            data = response.json()
+            installed = data.get("installed", {})
+            lines = ["Язык в настройках: " + language_items[safe_index(self.get_setting("voxify_language", 0), language_items)]]
+            for language in sorted(installed.keys()):
+                lines.append(language + ": " + ", ".join(installed[language][:6]))
+
+            BulletinHelper.show_info("\n".join(lines[:45]))
+        except Exception as e:
+            BulletinHelper.show_error(str(e))
+
+    def _voice_exists(self, voice):
+        response = requests.get(self._server_url() + "/voices", timeout=10)
+        if response.status_code != 200:
+            raise Exception(self._extract_error(response))
+        data = response.json()
+        voices = data.get("voices", {})
+        return voice in voices
+
+    def _extract_error(self, response):
+        try:
+            data = response.json()
+            if isinstance(data, dict) and data.get("error"):
+                return str(data.get("error"))
+        except Exception:
+            pass
+        try:
+            return response.text[:600]
+        except Exception:
+            return "HTTP {}".format(response.status_code)
+
+    def _help_text(self):
+        return (
+            ".tts текст\n"
+            ".voxvoices - список голосов\n"
+            ".voxlangs - языки и голоса\n"
+            ".voxvoice download ru_RU-irina-medium\n"
+            ".voxvoice use voice_id\n"
+            ".voxvoice auto\n"
+            ".voxvoice add myvoice ru_RU url.onnx url.onnx.json\n"
+            ".voxvoice upload myvoice ru_RU /path/model.onnx /path/model.onnx.json\n"
+            ".voxvoice del myvoice"
+        )
+
+
+class LoadingDialogHelper:
+    def __init__(self):
+        self.is_ready = False
+
+        current_fragment = get_last_fragment()
+        if not current_fragment:
+            BulletinHelper.show_error("Ошибка интерфейса")
+            return
+
+        activity = current_fragment.getParentActivity()
+        if not activity:
+            BulletinHelper.show_error("Ошибка интерфейса")
+            return
+
+        self.is_ready = True
+        self.alert = AlertDialogBuilder(activity, AlertDialogBuilder.ALERT_TYPE_SPINNER)
+        self.alert.set_title("Озвучиваем текст")
+        self.alert.set_message("Voxify генерирует голосовое сообщение...")
+        self.alert.set_cancelable(False)
+
+    def show(self):
+        if self.is_ready is True:
+            self.alert.show()
+
+    def destruct(self):
+        if self.is_ready is True:
+            self.alert.dismiss()
